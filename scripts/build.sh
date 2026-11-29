@@ -1,25 +1,35 @@
 #!/bin/bash
-# Build Proton-CachyOS's arm64 Proton for arm64 CPUs without LSE atomics (ARMv8.0).
+# Build Proton-CachyOS's arm64 Proton for ARMv8.0 CPUs (no LSE atomics) or for ARMv8.1 and later.
 #
-#   build.sh <tag> <workdir>    a Proton-CachyOS release tag, e.g. cachyos-11.0-20261015-slr
+#   build.sh <tag> <workdir> [armv8|armv8.1]    a Proton-CachyOS release tag, e.g. cachyos-11.0-20261015-slr
 #
-# Produces <workdir>/proton-<tag>-armv8.tar.zst with .sha256 and .sha512 next to it.
-# Needs git, make, curl, zstd, python3, llvm-objdump and a container engine (CONTAINER_ENGINE, default docker).
+# Produces <workdir>/proton-<tag>-<target>.tar.zst with .sha256 and .sha512 next to it; one target per
+# workdir. Needs git, make, curl, zstd, python3, llvm-objdump and a container engine (CONTAINER_ENGINE,
+# default docker).
 #
 # The build is CachyOS's own arm64 one (its release.yml: configure.sh --target-arch=arm64
 # --without-nvidia-libs, then make redist), except that Makefile.in's arm64 targets drop from
-# -march=armv8.2-a to -march=armv8-a (C and Rust) and FEX is tuned for a generic CPU. Each of those
-# edits must hit exactly the lines expected: when CachyOS changes them, the build stops here instead
-# of shipping a build that still has LSE. The LSE scan at the end is the release gate either way.
-# patches/ holds the few fixes this build adds to CachyOS's sources (README.md, Patches).
+# -march=armv8.2-a -mtune=cortex-x3 to -march=armv8-a (armv8, the default) or -march=armv8.1-a
+# (armv8.1), C and Rust, and FEX is tuned for a generic CPU (built for ARMv8.1 in armv8.1). Each of
+# those edits must hit exactly the lines expected: when CachyOS changes them, the build stops here
+# instead of shipping a build for the wrong CPUs. For armv8 the LSE scan at the end is the release gate
+# either way. patches/ holds the few fixes this build adds to CachyOS's sources (README.md, Patches).
 set -euo pipefail
 
-TAG=${1:?usage: build.sh <tag> <workdir>}
-WORK=${2:?usage: build.sh <tag> <workdir>}
+TAG=${1:?usage: build.sh <tag> <workdir> [armv8|armv8.1]}
+WORK=${2:?usage: build.sh <tag> <workdir> [armv8|armv8.1]}
+TARGET=${3:-armv8}
+case $TARGET in
+    armv8)   MARCH=armv8-a   RUSTCPU='-Ctarget-cpu=generic' FEXTUNE='-DTUNE_CPU=generic'
+             NEWER='armv8\.[1-9]' ARCH=ARMv8.0 ;;
+    armv8.1) MARCH=armv8.1-a RUSTCPU='-Ctarget-cpu=generic -Ctarget-feature=+v8.1a'
+             FEXTUNE='-DTUNE_CPU=generic -DTUNE_ARCH=armv8.1-a' NEWER='armv8\.[2-9]' ARCH=ARMv8.1 ;;
+    *) echo "build.sh: the target is armv8 or armv8.1, not $TARGET" >&2; exit 1 ;;
+esac
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 REPO=https://github.com/CachyOS/proton-cachyos.git
-NAME=proton-$TAG-armv8
-DISPLAY="Proton-CachyOS ${TAG#cachyos-} (ARMv8.0)"
+NAME=proton-$TAG-$TARGET
+DISPLAY="Proton-CachyOS ${TAG#cachyos-} ($ARCH)"
 
 edit() {  # edit <file> <expected count> <sed expression>: the expression must change that many lines
     local file=$1 want=$2 expr=$3 before
@@ -39,9 +49,9 @@ cd "$WORK"
 if [ ! -d proton ]; then
     git clone --branch "$TAG" --filter=tree:0 "$REPO" proton
     git -C proton submodule update --init --recursive --filter=tree:0 --jobs 8
-    edit proton/Makefile.in 2 's/^\(aarch64\|arm64ec\)_CFLAGS \(:\?=\) -O2 -march=armv8\.2-a -mtune=cortex-x3$/\1_CFLAGS \2 -O2 -march=armv8-a/'
-    edit proton/Makefile.in 2 's/^\(aarch64\|arm64ec\)_RUSTFLAGS \(:\?=\) \(.*\)-Ctarget-cpu=armv8\.2-a$/\1_RUSTFLAGS \2 \3-Ctarget-cpu=generic/'
-    edit proton/Makefile.in 1 's/-DTUNE_CPU=none /-DTUNE_CPU=generic /'
+    edit proton/Makefile.in 2 "s/^\(aarch64\|arm64ec\)_CFLAGS \(:\?=\) -O2 -march=armv8\.2-a -mtune=cortex-x3\$/\1_CFLAGS \2 -O2 -march=$MARCH/"
+    edit proton/Makefile.in 2 "s/^\(aarch64\|arm64ec\)_RUSTFLAGS \(:\?=\) \(.*\)-Ctarget-cpu=armv8\.2-a\$/\1_RUSTFLAGS \2 \3$RUSTCPU/"
+    edit proton/Makefile.in 1 "s/-DTUNE_CPU=none /$FEXTUNE /"
     # patches/<folder>/*.patch go into that folder of the checkout (a submodule) as commits, so its
     # version says it is patched. One that does not apply stops the build.
     for p in $(cd "$HERE/patches" && find . -name '*.patch' | sort); do
@@ -52,10 +62,14 @@ if [ ! -d proton ]; then
             exit 1
         fi
     done
+    echo "$TARGET" > .target
+elif [ "$(cat .target 2>/dev/null || echo armv8)" != "$TARGET" ]; then
+    echo "build.sh: $WORK holds the $(cat .target 2>/dev/null || echo armv8) build's checkout: use another workdir for $TARGET" >&2
+    exit 1
 fi
 shopt -s nullglob
-if grep -n 'armv8\.[1-9]\|cortex-x' proton/Makefile.in proton/extras/*.mk; then
-    echo "build.sh: Makefile rules above still target ARMv8.1+: refresh build.sh for $TAG" >&2
+if grep -n "$NEWER\|cortex-x" proton/Makefile.in proton/extras/*.mk; then
+    echo "build.sh: Makefile rules above target CPUs newer than $ARCH: refresh build.sh for $TAG" >&2
     exit 1
 fi
 
@@ -102,8 +116,11 @@ make redist
 rm -f "$NAME.tar.xz" "$NAME.sha512sum"
 sed -i "s|\"display_name\" \"$NAME\"|\"display_name\" \"$DISPLAY\"|" "$NAME/compatibilitytool.vdf"
 
-python3 "$HERE/scripts/scan-lse.py" --objdump "${OBJDUMP:-llvm-objdump}" --allow "$HERE/scan-allow.txt" \
-    "$NAME/files" "$NAME/protonfixes"
+# armv8 only: the scan is for LSE, which the ARMv8.1 build is meant to use.
+if [ "$TARGET" = armv8 ]; then
+    python3 "$HERE/scripts/scan-lse.py" --objdump "${OBJDUMP:-llvm-objdump}" --allow "$HERE/scan-allow.txt" \
+        "$NAME/files" "$NAME/protonfixes"
+fi
 
 cd "$WORK"
 tar -C "build/$NAME" --transform "s|^\./|$NAME/|" -cf - . | zstd -19 -T0 -o "$NAME.tar.zst"

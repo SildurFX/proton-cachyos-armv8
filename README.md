@@ -1,13 +1,15 @@
 # proton-cachyos-armv8
 
-[Proton-CachyOS](https://github.com/CachyOS/proton-cachyos)'s arm64 build for arm64 CPUs **without LSE
-atomics** (ARMv8.0: Cortex-A53/A57/A72/A73, e.g. Snapdragon 662 / SM6115).
+[Proton-CachyOS](https://github.com/CachyOS/proton-cachyos)'s arm64 build, twice: for arm64 CPUs **without
+LSE atomics** (ARMv8.0: Cortex-A53/A57/A72/A73, e.g. Snapdragon 662 / SM6115), and for ARMv8.1 and later, so
+that every other arm64 CPU gets the same patches.
 
-CachyOS builds its arm64 Proton with `-march=armv8.2-a -mtune=cortex-x3`, so on these CPUs its Wine, DXVK and
+CachyOS builds its arm64 Proton with `-march=armv8.2-a -mtune=cortex-x3`, so on ARMv8.0 CPUs its Wine, DXVK and
 FEX components fault on the first atomic instruction, or run only through slow kernel emulation. These builds
 are CachyOS's own arm64 build (its `release.yml`: `configure.sh --target-arch=arm64 --without-nvidia-libs`,
-`make redist`) with the arm64 targets at `-march=armv8-a` (C) and `-Ctarget-cpu=generic` (Rust), and FEX
-tuned for a generic CPU, plus the patches below. Everything else is CachyOS's: DXVK-Sarek
+`make redist`) with the arm64 targets at `-march=armv8-a` or `-march=armv8.1-a` (C) and
+`-Ctarget-cpu=generic`, `+v8.1a` for ARMv8.1 (Rust), and FEX tuned for a generic CPU (built for ARMv8.1 in
+the ARMv8.1 build), plus the patches below. Everything else is CachyOS's: DXVK-Sarek
 (`PROTON_DXVK_SAREK=1`), umu and umu-protonfixes, so it also runs games without the Steam client
 (`UMU_ID`), as umu-run does.
 
@@ -42,29 +44,31 @@ order, before the build. One that no longer applies stops the build.
 ## Releases
 
 CI (`.github/workflows/sync.yml`, daily) builds Proton-CachyOS's newest `cachyos-<version>-<date>-slr`
-release on GitHub's arm64 runners and publishes it with `proton-<tag>-armv8.tar.zst` and its `.sha256` and
-`.sha512`, as `<tag>-armv8`, or `<tag>-armv8-r<n>` from the recipe's revision 2 on (`revision`,
-`scripts/release-tag.sh`). Raising `revision` after a change to `patches/` or `scripts/build.sh` releases
-the newest tag again; installers that take the newest release by Proton version and then date pick it up.
+release on GitHub's arm64 runners and publishes it with `proton-<tag>-armv8.tar.zst` (ARMv8.0) and
+`proton-<tag>-armv8.1.tar.zst` (ARMv8.1), each with its `.sha256` and `.sha512`, as `<tag>-armv8`, or
+`<tag>-armv8-r<n>` from the recipe's revision 2 on (`revision`, `scripts/release-tag.sh`). Raising
+`revision` after a change to `patches/` or `scripts/build.sh` releases the newest tag again; installers that
+take the newest release by Proton version and then date pick it up.
 
-A release is published only when every native arm64 binary passes `scripts/scan-lse.py`: no LSE/RCpc
-instruction outside the compiler's runtime-checked outline-atomics helpers. Exceptions go in
-`scan-allow.txt`. When CachyOS changes the Makefile lines the build edits, `scripts/build.sh` stops and the
-workflow opens an issue, rather than building something that still has LSE.
+A release is published only when both builds succeed and every native arm64 binary of the ARMv8.0 build
+passes `scripts/scan-lse.py`: no LSE/RCpc instruction outside the compiler's runtime-checked outline-atomics
+helpers. Exceptions go in `scan-allow.txt`. When CachyOS changes the Makefile lines the build edits,
+`scripts/build.sh` stops and the workflow opens an issue, rather than building for the wrong CPUs.
 
 ## Install
 
 ```sh
 mkdir -p ~/.steam/root/compatibilitytools.d
-tar -C ~/.steam/root/compatibilitytools.d --zstd -xf proton-<tag>-armv8.tar.zst
+tar -C ~/.steam/root/compatibilitytools.d --zstd -xf proton-<tag>-armv8.1.tar.zst
 ```
 
-Restart Steam and pick "Proton-CachyOS … (ARMv8.0)" per game or as the default.
+Take `armv8.1` where `/proc/cpuinfo` lists `atomics`, else `armv8`. Restart Steam and pick
+"Proton-CachyOS … (ARMv8.1)" (or "… (ARMv8.0)") per game or as the default.
 
 ## Build locally
 
-`scripts/build.sh <tag> <workdir>` on an arm64 Linux host with docker (or `CONTAINER_ENGINE=podman`), git,
-make, curl, zstd, python3 and llvm-objdump.
+`scripts/build.sh <tag> <workdir> [armv8|armv8.1]` (one target per workdir) on an arm64 Linux host with
+docker (or `CONTAINER_ENGINE=podman`), git, make, curl, zstd, python3 and llvm-objdump.
 
 Proton's speech synthesis (piper) needs onnxruntime 1.14.1, which piper-phonemize downloaded from
 `microsoft/onnxruntime` on GitHub until that repository went away (2026-11). `build.sh` now takes the same

@@ -1,8 +1,9 @@
 name: Sync
 
-# Builds Proton-CachyOS's newest release for ARMv8.0: the newest published, non-prerelease
-# `cachyos-<major>.<minor>-<yyyymmdd>-slr` release of CachyOS/proton-cachyos (by version, then date),
-# unless its release here for the recipe's revision (scripts/release-tag.sh) exists already.
+# Builds Proton-CachyOS's newest release for ARMv8.0 and for ARMv8.1: the newest published,
+# non-prerelease `cachyos-<major>.<minor>-<yyyymmdd>-slr` release of CachyOS/proton-cachyos (by version,
+# then date), unless its release here for the recipe's revision (scripts/release-tag.sh) exists already.
+# One release carries both builds, so it is published only when both are built.
 
 on:
   schedule:
@@ -59,8 +60,12 @@ jobs:
     if: needs.plan.outputs.tag != ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
+    strategy:
+      matrix:
+        target: [armv8, armv8.1]
     env:
       TAG: ${{ needs.plan.outputs.tag }}
+      TARGET: ${{ matrix.target }}
     steps:
       - name: Free disk space
         uses: endersonmenezes/free-disk-space@v3
@@ -89,18 +94,53 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ~/.ccache
-          key: ccache-cachyos-${{ github.run_id }}
-          restore-keys: ccache-cachyos-
+          key: ccache-cachyos-${{ matrix.target }}-${{ github.run_id }}
+          # The ARMv8.0 build's caches from before the ARMv8.1 build were ccache-cachyos-<run>
+          restore-keys: |
+            ccache-cachyos-${{ matrix.target }}-
+            ${{ matrix.target == 'armv8' && 'ccache-cachyos-' || format('ccache-cachyos-{0}-', matrix.target) }}
 
       - name: Build
-        run: CCACHE_DIR="$HOME/.ccache" scripts/build.sh "$TAG" "$RUNNER_TEMP/work"
+        run: CCACHE_DIR="$HOME/.ccache" scripts/build.sh "$TAG" "$RUNNER_TEMP/work" "$TARGET"
 
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v5
         with:
           path: ~/.ccache
-          key: ccache-cachyos-${{ github.run_id }}
+          key: ccache-cachyos-${{ matrix.target }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ runner.temp }}/work/proton-${{ env.TAG }}-${{ matrix.target }}.tar.zst*
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Build failed: $TAG"
+          gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number' | grep -q . ||
+            gh issue create --title "$title" \
+              --body "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID ($TARGET). If build.sh's Makefile edits or a patch in patches/ no longer match \`$TAG\`, refresh them."
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Release
         env:
@@ -109,12 +149,16 @@ jobs:
         # A draft until every file is uploaded: a release that exists is a complete one, so the plan
         # job may skip its tag. A draft left by a failed upload is deleted and made again.
         run: |
-          f="$RUNNER_TEMP/work/proton-$TAG-armv8.tar.zst"
+          files=()
+          for t in armv8 armv8.1; do
+            f="dist/proton-$TAG-$t.tar.zst"
+            files+=("$f" "$f.sha256" "$f.sha512")
+          done
           rel=$(scripts/release-tag.sh "$TAG")
           gh release delete "$rel" --yes 2>/dev/null || true
-          gh release create "$rel" --draft --title "Proton-CachyOS ${TAG#cachyos-} (ARMv8.0)" \
-            --notes "Proton-CachyOS's [\`$TAG\`](https://github.com/CachyOS/proton-cachyos/releases/tag/$TAG) arm64 build, for ARMv8.0 CPUs (no LSE atomics): \`-march=armv8-a\`, and no inline LSE/RCpc in its arm64 binaries, with the patches in [\`patches/\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/patches). Extract into \`compatibilitytools.d\`." \
-            "$f" "$f.sha256" "$f.sha512"
+          gh release create "$rel" --draft --title "Proton-CachyOS ${TAG#cachyos-} (ARMv8.0, ARMv8.1)" \
+            --notes "Proton-CachyOS's [\`$TAG\`](https://github.com/CachyOS/proton-cachyos/releases/tag/$TAG) arm64 build, with the patches in [\`patches/\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/patches), twice: \`proton-$TAG-armv8.tar.zst\` for ARMv8.0 CPUs (no LSE atomics; \`-march=armv8-a\`, and no inline LSE/RCpc in its arm64 binaries) and \`proton-$TAG-armv8.1.tar.zst\` for ARMv8.1 and later (\`-march=armv8.1-a\`). Extract one into \`compatibilitytools.d\`." \
+            "${files[@]}"
           gh release edit "$rel" --draft=false
 
       - name: Report failure
