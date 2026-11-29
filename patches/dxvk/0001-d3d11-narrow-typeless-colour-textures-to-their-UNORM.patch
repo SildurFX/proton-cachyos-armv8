@@ -1,0 +1,409 @@
+From 908ce595a89171172f0e36d3f1acb2741bb2731c Mon Sep 17 00:00:00 2001
+From: sunshineinabox <aqemail@gmail.com>
+Date: Sun, 29 Nov 2026 12:55:45 -0800
+Subject: [PATCH] [d3d11] narrow typeless colour textures to their UNORM view
+ formats
+
+Typeless RGBA8 and RGB10A2 textures that only D3D11 sees get just their UNORM (and sRGB) view formats, so that Turnip on the Adreno 6xx keeps them compressed. The first view in another format of the family moves the image to storage that takes the whole family, contents included, through ensureImageCompatibility (d3d11.narrowTypelessFormats, Auto: on for the Adreno 6xx).
+---
+ dxvk.conf                    |  12 ++++
+ src/d3d11/d3d11_device.cpp   |  31 +++++++++
+ src/d3d11/d3d11_device.h     |  10 +++
+ src/d3d11/d3d11_options.cpp  |   1 +
+ src/d3d11/d3d11_options.h    |   6 ++
+ src/d3d11/d3d11_texture.cpp  | 118 ++++++++++++++++++++++++++++++++++-
+ src/d3d11/d3d11_texture.h    |  47 ++++++++++++++
+ src/d3d11/d3d11_view_rtv.cpp |   1 +
+ src/d3d11/d3d11_view_srv.cpp |   1 +
+ 9 files changed, 224 insertions(+), 3 deletions(-)
+
+diff --git a/dxvk.conf b/dxvk.conf
+index b403f62..dd92603 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -337,6 +337,18 @@
+ # d3d11.disableMsaa = False
+ 
+ 
++# Creates typeless RGBA8 and RGB10A2 textures with only their UNORM (and
++# sRGB) view formats, so that the driver can keep them compressed. A view in
++# another format of the family moves the texture to storage that takes its
++# whole family, contents included. Auto turns it on for the Adreno 6xx,
++# where Turnip compresses no image whose format list mixes UNORM with SNORM
++# or integer formats.
++#
++# Supported values: Auto, True, False
++
++# d3d11.narrowTypelessFormats = Auto
++
++
+ # Forces insertion of memory and control barriers after writes to group-shared
+ # memory in compute shaders. This is only intended to be used as a workaround
+ # for games that don't properly synchronize access to groupshard variables, and
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 323f182..ad1f62f 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -56,6 +56,13 @@ namespace dxvk {
+     m_initializer = new D3D11Initializer(this);
+     m_context     = new D3D11ImmediateContext(this, m_dxvkDevice);
+     m_d3d10Device = new D3D10Device(this, m_context.ptr());
++
++    // Auto: the Adreno 6xx, whose chip ids (Turnip's device ids) start with 6
++    const auto& gpu = m_dxvkDevice->properties().core.properties;
++
++    m_narrowTypelessFormats = m_d3d11Options.narrowTypelessFormats == Tristate::Auto
++      ? gpu.vendorID == 0x5143u && (gpu.deviceID >> 24u) == 0x06u
++      : m_d3d11Options.narrowTypelessFormats == Tristate::True;
+   }
+   
+   
+@@ -2752,6 +2759,30 @@ namespace dxvk {
+   }
+ 
+ 
++  bool D3D11Device::WidenImage(
++    const Rc<DxvkImage>&            Image,
++    const DXGI_VK_FORMAT_FAMILY&    Formats) {
++    bool feedback = false;
++
++    auto chunk = AllocCsChunk(DxvkCsChunkFlag::SingleUse);
++
++    chunk->push([
++      cImage    = Image,
++      cFormats  = Formats,
++      &feedback
++    ] (DxvkContext* ctx) {
++      DxvkImageUsageInfo usageInfo;
++      usageInfo.viewFormatCount = cFormats.FormatCount;
++      usageInfo.viewFormats = cFormats.Formats;
++
++      feedback = ctx->ensureImageCompatibility(cImage, usageInfo);
++    });
++
++    m_context->InjectCsChunk(DxvkCsQueue::HighPriority, std::move(chunk), true);
++    return feedback;
++  }
++
++
+   DxvkShaderOptions D3D11Device::GetShaderOptions(
+     const Rc<DxvkDevice>&             Device,
+     const D3D11Options&               Options) {
+diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
+index 2bcae47..2b7cb16 100644
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -476,6 +476,14 @@ namespace dxvk {
+       const Rc<DxvkImage>&            Image,
+             VkImageUsageFlags         Usage);
+ 
++    bool WidenImage(
++      const Rc<DxvkImage>&            Image,
++      const DXGI_VK_FORMAT_FAMILY&    Formats);
++
++    bool NarrowTypelessFormats() const {
++      return m_narrowTypelessFormats;
++    }
++
+     static D3D_FEATURE_LEVEL GetMaxFeatureLevel(const DxvkDevice& Device);
+     
+     DxvkBarrierControlFlags GetOptionsBarrierControlFlags() {
+@@ -505,6 +513,8 @@ namespace dxvk {
+ 
+     DxvkShaderOptions               m_shaderOptions = { };
+ 
++    bool                            m_narrowTypelessFormats = false;
++
+     DxvkCsChunkPool                 m_csChunkPool;
+ 
+     D3D11Initializer*               m_initializer = nullptr;
+diff --git a/src/d3d11/d3d11_options.cpp b/src/d3d11/d3d11_options.cpp
+index 84cfbf5..29ee1f3 100644
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -23,6 +23,7 @@ namespace dxvk {
+     this->clampNegativeLodBias  = config.getOption<bool>("d3d11.clampNegativeLodBias", false);
+     this->forceSampleRateShading = config.getOption<bool>("d3d11.forceSampleRateShading", false);
+     this->disableMsaa           = config.getOption<bool>("d3d11.disableMsaa", false);
++    this->narrowTypelessFormats = config.getOption<Tristate>("d3d11.narrowTypelessFormats", Tristate::Auto);
+     this->enableContextLock     = config.getOption<bool>("d3d11.enableContextLock", false);
+     this->deferSurfaceCreation  = config.getOption<bool>("dxgi.deferSurfaceCreation", false);
+     this->maxFrameLatency       = config.getOption<int32_t>("dxgi.maxFrameLatency", 0);
+diff --git a/src/d3d11/d3d11_options.h b/src/d3d11/d3d11_options.h
+index 0cd87db..3e830c0 100644
+--- a/src/d3d11/d3d11_options.h
++++ b/src/d3d11/d3d11_options.h
+@@ -78,6 +78,12 @@ namespace dxvk {
+     /// performs the required shader and resolve fixups.
+     bool disableMsaa = false;
+ 
++    /// Create typeless RGBA8 and RGB10A2 textures with only their UNORM
++    /// (and sRGB) view formats, so that the driver can compress them. A
++    /// view in another format of the family widens the texture. Auto is
++    /// on for the Adreno 6xx (D3D11Device::NarrowTypelessFormats).
++    Tristate narrowTypelessFormats = Tristate::Auto;
++
+     /// Dynamic resources with the given bind flags will be allocated
+     /// in cached system memory. Enabled automatically when recording
+     /// an api trace.
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 2da6f5c..783f657 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -221,6 +221,11 @@ namespace dxvk {
+     if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && imageInfo.sharing.mode == DxvkSharedHandleMode::None)
+       imageInfo.layout = OptimizeLayout(imageInfo.usage);
+ 
++    // Typeless colour textures may get only the view formats that share
++    // the base format's encoding, so that the driver can compress them
++    if (CanNarrowFormats(imageInfo, vkImage, isMultiPlane))
++      NarrowFormats(imageInfo);
++
+     // Check if we can actually create the image
+     if (!CheckImageSupport(&imageInfo, imageInfo.tiling)) {
+       throw DxvkError(str::format(
+@@ -265,6 +270,106 @@ namespace dxvk {
+   D3D11CommonTexture::~D3D11CommonTexture() {
+     
+   }
++
++
++  bool D3D11CommonTexture::CanNarrowFormats(
++    const DxvkImageCreateInfo&  ImageInfo,
++          VkImage               Image,
++          bool                  IsMultiPlane) const {
++    if (!m_device->NarrowTypelessFormats())
++      return false;
++
++    if (!(ImageInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) || ImageInfo.viewFormatCount < 2)
++      return false;
++
++    // Only images that nothing but D3D11's own views, copies and clears
++    // can see, and that can move: no mapping, sharing, interop or tiles
++    if (Image != VK_NULL_HANDLE || m_11on12.Resource != nullptr
++     || m_mapMode != D3D11_COMMON_TEXTURE_MAP_MODE_NONE
++     || ImageInfo.shared || ImageInfo.sharing.mode != DxvkSharedHandleMode::None
++     || IsMultiPlane || ImageInfo.tiling != VK_IMAGE_TILING_OPTIMAL
++     || (m_dxgiUsage & DXGI_USAGE_BACK_BUFFER))
++      return false;
++
++    const UINT miscFlags = D3D11_RESOURCE_MISC_SHARED
++                         | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
++                         | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
++                         | D3D11_RESOURCE_MISC_GDI_COMPATIBLE
++                         | D3D11_RESOURCE_MISC_TILED;
++
++    // UAVs add the R32 formats; depth and video are left alone
++    const UINT bindFlags = D3D11_BIND_UNORDERED_ACCESS
++                         | D3D11_BIND_DEPTH_STENCIL
++                         | D3D11_BIND_DECODER
++                         | D3D11_BIND_VIDEO_ENCODER;
++
++    if ((m_desc.MiscFlags & miscFlags) || (m_desc.BindFlags & bindFlags))
++      return false;
++
++    // Families whose members compress differently on the Adreno 6xx: RGBA8
++    // (UNORM and sRGB apart from SNORM and the integer formats) and RGB10A2
++    return ImageInfo.format == VK_FORMAT_R8G8B8A8_UNORM
++        || ImageInfo.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++  }
++
++
++  void D3D11CommonTexture::NarrowFormats(
++          DxvkImageCreateInfo&  ImageInfo) {
++    VkFormat srgb = ImageInfo.format == VK_FORMAT_R8G8B8A8_UNORM
++      ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_UNDEFINED;
++
++    for (uint32_t i = 0; i < ImageInfo.viewFormatCount; i++) {
++      m_fullFamily.Add(ImageInfo.viewFormats[i]);
++
++      if (ImageInfo.viewFormats[i] == ImageInfo.format || ImageInfo.viewFormats[i] == srgb)
++        m_viewFamily.Add(ImageInfo.viewFormats[i]);
++    }
++
++    if (m_viewFamily.FormatCount < m_fullFamily.FormatCount) {
++      ImageInfo.viewFormatCount = m_viewFamily.FormatCount;
++      ImageInfo.viewFormats     = m_viewFamily.Formats;
++
++      m_narrowable = true;
++      m_narrowed.store(true, std::memory_order_relaxed);
++    }
++  }
++
++
++  void D3D11CommonTexture::WidenFormats(
++          VkFormat              Format) {
++    if (Format != VK_FORMAT_UNDEFINED
++     && (FamilyHas(m_viewFamily, Format) || !FamilyHas(m_fullFamily, Format)))
++      return;
++
++    std::lock_guard<dxvk::mutex> lock(m_narrowMutex);
++
++    if (!m_narrowed.load(std::memory_order_relaxed))
++      return;
++
++    // New storage that takes the whole family, with the contents; the
++    // views follow it. On the Adreno 6xx the image is no longer compressed.
++    if (m_device->WidenImage(m_image, m_fullFamily)) {
++      Logger::info(str::format("D3D11: Widened ", m_desc.Width, "x", m_desc.Height,
++        " typeless texture to its full format list for a ", Format, " view"));
++    } else {
++      Logger::warn(str::format("D3D11: Cannot widen ", m_desc.Width, "x", m_desc.Height,
++        " typeless texture for a ", Format, " view"));
++    }
++
++    m_narrowed.store(false, std::memory_order_release);
++  }
++
++
++  bool D3D11CommonTexture::FamilyHas(
++    const DXGI_VK_FORMAT_FAMILY& Family,
++          VkFormat              Format) {
++    for (uint32_t i = 0; i < Family.FormatCount; i++) {
++      if (Family.Formats[i] == Format)
++        return true;
++    }
++
++    return false;
++  }
+   
+   
+   VkDeviceSize D3D11CommonTexture::ComputeMappedOffset(UINT Subresource, UINT Plane, VkOffset3D Offset) const {
+@@ -331,6 +436,10 @@ namespace dxvk {
+   bool D3D11CommonTexture::CheckViewCompatibility(UINT BindFlags, DXGI_FORMAT Format, UINT Plane) const {
+     const DxvkImageCreateInfo& imageInfo = m_image->info();
+ 
++    // A narrowed texture takes views of its whole family, which widen it
++    uint32_t        viewFormatCount = m_narrowable ? m_fullFamily.FormatCount : imageInfo.viewFormatCount;
++    const VkFormat* viewFormats     = m_narrowable ? m_fullFamily.Formats     : imageInfo.viewFormats;
++
+     // Check whether the given bind flags are supported
+     if ((m_desc.BindFlags & BindFlags) != BindFlags)
+       return false;
+@@ -361,14 +470,14 @@ namespace dxvk {
+       // If there is a list of compatible formats, the view format must be
+       // included in that list. For planar formats, the list is laid out in
+       // such a way that the n-th format is supported for the n-th plane. 
+-      for (size_t i = Plane; i < imageInfo.viewFormatCount; i += planeCount) {
+-        if (imageInfo.viewFormats[i] == viewFormat.Format) {
++      for (size_t i = Plane; i < viewFormatCount; i += planeCount) {
++        if (viewFormats[i] == viewFormat.Format) {
+           return true;
+         }
+       }
+ 
+       // Otherwise, all bit-compatible formats can be used.
+-      if (imageInfo.viewFormatCount == 0 && planeCount == 1) {
++      if (viewFormatCount == 0 && planeCount == 1) {
+         auto baseFormatInfo = lookupFormatInfo(baseFormat.Format);
+         auto viewFormatInfo = lookupFormatInfo(viewFormat.Format);
+         
+@@ -1224,6 +1333,9 @@ namespace dxvk {
+           VkImage*              pHandle,
+           VkImageLayout*        pLayout,
+           VkImageCreateInfo*    pInfo) {
++    // The caller may view the image in any format of its family
++    m_texture->EnsureAllViewFormats();
++
+     const Rc<DxvkImage> image = m_texture->GetImage();
+ 
+     if (!m_locked.load()) {
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 589603c..59bc9f1 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -7,6 +7,8 @@
+ 
+ #include "../d3d10/d3d10_texture.h"
+ 
++#include "../dxgi/dxgi_format.h"
++
+ #include "d3d11_device_child.h"
+ #include "d3d11_interfaces.h"
+ #include "d3d11_on_12.h"
+@@ -516,6 +518,29 @@ namespace dxvk {
+             UINT                BindFlags,
+             DXGI_FORMAT         Format,
+             UINT                Plane) const;
++
++    /**
++     * \brief Makes sure that the image takes views in a format
++     *
++     * A texture narrowed by d3d11.narrowTypelessFormats gets the
++     * rest of its format family when a view first needs one of them.
++     * \param [in] Format The view format
++     */
++    void EnsureViewFormat(
++            VkFormat            Format) {
++      if (unlikely(m_narrowed.load(std::memory_order_acquire)))
++        WidenFormats(Format);
++    }
++
++    /**
++     * \brief Makes sure that the image takes its whole format family
++     *
++     * For callers that see the Vulkan image itself.
++     */
++    void EnsureAllViewFormats() {
++      if (unlikely(m_narrowed.load(std::memory_order_acquire)))
++        WidenFormats(VK_FORMAT_UNDEFINED);
++    }
+     
+     /**
+      * \brief Retrieves D3D11on12 resource info
+@@ -588,6 +613,28 @@ namespace dxvk {
+ 
+     void*                         m_mapPtr = nullptr;
+ 
++    // d3d11.narrowTypelessFormats: the image's own format list and its family
++    DXGI_VK_FORMAT_FAMILY         m_viewFamily;
++    DXGI_VK_FORMAT_FAMILY         m_fullFamily;
++    bool                          m_narrowable = false;
++    std::atomic<bool>             m_narrowed = { false };
++    dxvk::mutex                   m_narrowMutex;
++
++    bool CanNarrowFormats(
++      const DxvkImageCreateInfo&  ImageInfo,
++            VkImage               Image,
++            bool                  IsMultiPlane) const;
++
++    void NarrowFormats(
++            DxvkImageCreateInfo&  ImageInfo);
++
++    void WidenFormats(
++            VkFormat              Format);
++
++    static bool FamilyHas(
++      const DXGI_VK_FORMAT_FAMILY& Family,
++            VkFormat              Format);
++
+     void CreateMappedBuffer(
+             UINT                  Subresource);
+     
+diff --git a/src/d3d11/d3d11_view_rtv.cpp b/src/d3d11/d3d11_view_rtv.cpp
+index ed6551e..4ceaf73 100644
+--- a/src/d3d11/d3d11_view_rtv.cpp
++++ b/src/d3d11/d3d11_view_rtv.cpp
+@@ -123,6 +123,7 @@ namespace dxvk {
+ 
+     if (texture) {
+       // Simply create view for existing image
++      texture->EnsureViewFormat(viewInfo.format);
+       m_view = texture->GetImage()->createView(viewInfo);
+     } else {
+       // If we're creating a buffer RTV, we need to explicitly
+diff --git a/src/d3d11/d3d11_view_srv.cpp b/src/d3d11/d3d11_view_srv.cpp
+index 78f4830..9c39735 100644
+--- a/src/d3d11/d3d11_view_srv.cpp
++++ b/src/d3d11/d3d11_view_srv.cpp
+@@ -177,6 +177,7 @@ namespace dxvk {
+       m_info.Image.NumLayers = viewInfo.layerCount;
+ 
+       // Create the underlying image view object
++      texture->EnsureViewFormat(viewInfo.format);
+       m_imageView = texture->GetImage()->createView(viewInfo);
+     }
+   }
+-- 
+2.56.1
+

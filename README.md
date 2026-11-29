@@ -26,6 +26,12 @@ order, before the build. One that no longer applies stops the build.
   SNORM views (Hollow Knight on the A610: 51.3 -> 47.4 ms GPU per frame). A view outside that list before
   the texture's first use rebuilds it with the whole family; a later one logs a warning, and
   `DXVK_CONFIG="d3d11.narrowTypelessFormats = False"` turns it off for a game.
+- `dxvk/0001`: the same narrowing in upstream DXVK (3.1.1), on by default on the Adreno 6xx only
+  (`d3d11.narrowTypelessFormats = Auto`; `True`/`False` per game). The A650 (SM8250) runs upstream DXVK and
+  drops UBWC for DXVK's whole RGBA8 family as the A610 does; Turnip keeps it on the A740 and later. A view
+  in another format of the family, before or after the texture's first use, moves it to storage that takes
+  the whole family, contents included (DXVK's `ensureImageCompatibility`), so no view reads wrong. Sarek's
+  `0001` is not needed here: upstream DXVK makes swap chains for vkd3d-proton already.
 - `wine/0001`: Wine's mount manager takes `PropertiesChanged` only from UDisks2's objects. Its match named
   no sender, so every property change on the system bus (systemd, NetworkManager, UPower, ...) made it call
   udisks2's `GetManagedObjects` again. Megabonk under Valve's Proton (same match) on the KONKR Pocket FIT
