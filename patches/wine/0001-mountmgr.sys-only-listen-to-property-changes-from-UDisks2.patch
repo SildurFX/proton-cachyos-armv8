@@ -1,0 +1,28 @@
+From 6a1a1fb82e33b83d3c9ae425e9a201412a9d624c Mon Sep 17 00:00:00 2001
+From: sunshineinabox <aqemail@gmail.com>
+Date: Fri, 27 Nov 2026 23:13:41 -0800
+Subject: [PATCH] mountmgr.sys: Only listen to property changes from UDisks2.
+
+The match took PropertiesChanged from every service on the system bus (systemd, NetworkManager, UPower), and each one made the filter call udisks2's GetManagedObjects again. Restrict it to UDisks2's objects, as the InterfacesAdded match already is.
+---
+ dlls/mountmgr.sys/dbus.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/mountmgr.sys/dbus.c b/dlls/mountmgr.sys/dbus.c
+index 99f37a3..5077d58 100644
+--- a/dlls/mountmgr.sys/dbus.c
++++ b/dlls/mountmgr.sys/dbus.c
+@@ -544,7 +544,9 @@ void run_dbus_loop(void)
+                                                    "interface='org.freedesktop.DBus.ObjectManager',"
+                                                    "path='/org/freedesktop/UDisks2'";
+     static const char udisks2_match_properties[] = "type='signal',"
+-                                                   "interface='org.freedesktop.DBus.Properties'";
++                                                   "interface='org.freedesktop.DBus.Properties',"
++                                                   "sender='org.freedesktop.UDisks2',"
++                                                   "path_namespace='/org/freedesktop/UDisks2'";
+ 
+ 
+     DBusError error;
+-- 
+2.56.1
+

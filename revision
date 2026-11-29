@@ -3,4 +3,5 @@
 # <tag>-armv8-r<revision> (scripts/release-tag.sh; revision 1 is plain <tag>-armv8).
 # 2: DXVK-Sarek's DXGI makes swap chains for vkd3d-proton (patches/extras/dxvk-sarek/0001).
 # 3: DXVK-Sarek narrows typeless colour textures to their UNORM view formats (0002).
-3
+# 4: Wine's mount manager takes property changes from UDisks2 only (patches/wine/0001).
+4

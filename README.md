@@ -26,6 +26,12 @@ order, before the build. One that no longer applies stops the build.
   SNORM views (Hollow Knight on the A610: 51.3 -> 47.4 ms GPU per frame). A view outside that list before
   the texture's first use rebuilds it with the whole family; a later one logs a warning, and
   `DXVK_CONFIG="d3d11.narrowTypelessFormats = False"` turns it off for a game.
+- `wine/0001`: Wine's mount manager takes `PropertiesChanged` only from UDisks2's objects. Its match named
+  no sender, so every property change on the system bus (systemd, NetworkManager, UPower, ...) made it call
+  udisks2's `GetManagedObjects` again. Megabonk under Valve's Proton (same match) on the KONKR Pocket FIT
+  Elite: 334 calls a minute, udisksd at 5.2% of a core; 59 a minute (1.0%) once RetroForge's powerd
+  stopped polling systemd every 3 s, the rest from NetworkManager scans and fan telemetry. With the patch
+  only udisks2's own changes reach it. Not in WineHQ master or Valve's Wine as of 2026-11-27.
 
 ## Releases
 
