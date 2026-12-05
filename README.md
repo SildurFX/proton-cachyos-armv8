@@ -34,6 +34,13 @@ order, before the build. One that no longer applies stops the build.
   in another format of the family, before or after the texture's first use, moves it to storage that takes
   the whole family, contents included (DXVK's `ensureImageCompatibility`), so no view reads wrong. Sarek's
   `0001` is not needed here: upstream DXVK makes swap chains for vkd3d-proton already.
+- `vkd3d-proton/0001`: vkd3d-proton copies 192-byte descriptors, and stays on descriptor sets when a driver
+  reports a descriptor size it has no copy routine for. RetroForge's Turnip gives the Adreno 650 8-bit storage
+  (DXVK 3 needs it), which takes three descriptors per storage buffer there: 192 bytes. vkd3d-proton's copy
+  routines stopped at 128, so its descriptor heaps got no CPU mapping and the first null descriptor was
+  written through a NULL pointer: Megabonk with `-force-d3d12` on the RP5 crashed at every start, right after
+  creating its device. With the patch it keeps descriptor buffers and draws its first screen. Not in
+  vkd3d-proton master as of 2026-12-04; Valve's Proton (ARM64) ships its own vkd3d-proton and still crashes.
 - `wine/0001`: Wine's mount manager takes `PropertiesChanged` only from UDisks2's objects. Its match named
   no sender, so every property change on the system bus (systemd, NetworkManager, UPower, ...) made it call
   udisks2's `GetManagedObjects` again. Megabonk under Valve's Proton (same match) on the KONKR Pocket FIT

@@ -1,0 +1,121 @@
+From 818e7c0f155482a9f93a3695b35eed772873e700 Mon Sep 17 00:00:00 2001
+From: sunshineinabox <aqemail@gmail.com>
+Date: Fri, 4 Dec 2026 17:52:17 -0800
+Subject: [PATCH] vkd3d: Copy 192-byte descriptors, and keep descriptor sets
+ for sizes we cannot copy.
+
+Turnip gives a storage buffer three descriptors on Adreno 6xx GPUs with 8-bit
+storage but no isam.v (16-bit, 32-bit and 8-bit views): 192 bytes. No host copy
+template matched that size, so the descriptor heap's sets kept a NULL host
+mapping, and the first null descriptor write copied into it. Megabonk with
+-force-d3d12 crashed right after creating its device.
+
+Add a 192-byte template. When a descriptor size still has none, don't use
+descriptor buffers: they have no descriptor set to fall back to for writes and
+copies.
+---
+ libs/vkd3d/resource.c      |  7 +++++++
+ libs/vkd3d/state.c         | 35 +++++++++++++++++++++++++++++++++++
+ libs/vkd3d/vkd3d_private.h |  1 +
+ 3 files changed, 43 insertions(+)
+
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index a8fc26b1..9bba580f 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -11358,6 +11358,13 @@ HRESULT vkd3d_global_descriptor_buffer_init(struct vkd3d_global_descriptor_buffe
+             requires_offset_buffer)
+         return S_OK;
+ 
++    /* Descriptor sizes we have no host copy template for would leave descriptor heaps without a host mapping. */
++    if (!vkd3d_bindless_supports_descriptor_buffer_copies(device))
++    {
++        WARN("Descriptor sizes are not supported for descriptor buffers, falling back to descriptor sets.\n");
++        return S_OK;
++    }
++
+     if (device->device_info.mutable_descriptor_features.mutableDescriptorType)
+     {
+         /* If we are forced to use MUTABLE_SINGLE_SET due to small address space for resources,
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 1945f15a..8c550a38 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -7324,6 +7324,7 @@ VKD3D_DECL_DESCRIPTOR_COPY_SIZE(32)
+ VKD3D_DECL_DESCRIPTOR_COPY_SIZE(48)
+ VKD3D_DECL_DESCRIPTOR_COPY_SIZE(64)
+ VKD3D_DECL_DESCRIPTOR_COPY_SIZE(128)
++VKD3D_DECL_DESCRIPTOR_COPY_SIZE(192)
+ 
+ static pfn_vkd3d_host_mapping_copy_template vkd3d_bindless_find_copy_template(uint32_t descriptor_size)
+ {
+@@ -7343,6 +7344,8 @@ static pfn_vkd3d_host_mapping_copy_template vkd3d_bindless_find_copy_template(ui
+             return vkd3d_descriptor_copy_desc_64;
+         case 128:
+             return vkd3d_descriptor_copy_desc_128;
++        case 192:
++            return vkd3d_descriptor_copy_desc_192;
+         default:
+             break;
+     }
+@@ -7368,6 +7371,8 @@ static pfn_vkd3d_host_mapping_copy_template_single vkd3d_bindless_find_copy_temp
+             return vkd3d_descriptor_copy_desc_64_single;
+         case 128:
+             return vkd3d_descriptor_copy_desc_128_single;
++        case 192:
++            return vkd3d_descriptor_copy_desc_192_single;
+         default:
+             break;
+     }
+@@ -7619,6 +7624,36 @@ uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *de
+     return max_size;
+ }
+ 
++bool vkd3d_bindless_supports_descriptor_buffer_copies(struct d3d12_device *device)
++{
++    static const VkDescriptorType types[] =
++    {
++        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
++        VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
++        VK_DESCRIPTOR_TYPE_SAMPLER,
++    };
++    uint32_t size, i;
++
++    /* With descriptor buffers, every descriptor write and copy goes through the host copy templates,
++     * and there is no descriptor set to fall back to. A mutable descriptor takes the size of its
++     * largest type, so checking each type covers it. */
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++    {
++        size = vkd3d_get_descriptor_size_for_type(device, types[i]);
++        if (!vkd3d_bindless_find_copy_template(size) || !vkd3d_bindless_find_copy_template_single(size))
++        {
++            WARN("No host copy template for descriptor size %u.\n", size);
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ static uint32_t vkd3d_bindless_embedded_mutable_packed_metadata_offset(struct d3d12_device *device)
+ {
+     const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props = &device->device_info.descriptor_buffer_properties;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 3e71f89c..1b48a18b 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -6208,6 +6208,7 @@ static inline unsigned int d3d12_device_get_descriptor_handle_increment_size(
+ 
+ uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *device);
+ bool vkd3d_bindless_supports_embedded_mutable_type(struct d3d12_device *device, uint32_t flags);
++bool vkd3d_bindless_supports_descriptor_buffer_copies(struct d3d12_device *device);
+ 
+ static inline uint32_t vkd3d_bindless_embedded_mutable_raw_buffer_offset(struct d3d12_device *device)
+ {
+-- 
+2.56.1
+

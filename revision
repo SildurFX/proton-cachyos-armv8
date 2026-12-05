@@ -6,4 +6,5 @@
 # 4: Wine's mount manager takes property changes from UDisks2 only (patches/wine/0001).
 # 5: an ARMv8.1 build next to the ARMv8.0 one, and DXVK narrows typeless colour textures on the
 #    Adreno 6xx (patches/dxvk/0001).
-5
+# 6: vkd3d-proton copies 192-byte descriptors (patches/vkd3d-proton/0001).
+6
