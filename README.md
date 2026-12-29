@@ -247,6 +247,11 @@ commits, so from revision 5 (`dxvk/0001`) DXVK discarded its shader caches after
   `STATUS_PARTIAL_COPY` (`WriteProcessMemory` itself refuses such pages first). After DroidDeck PR 1163
   (maxjivi05), which does the `/proc/<pid>/mem` write from a preload in wineserver. Not in WineHQ master
   or Valve's Wine (`experimental_11.0`) as of 2026-12-17.
+- `wine/0018`: the 32-bit code of a WoW64 thread has its own alert (what `RtlWaitOnAddress` sleeps on, so SRW
+  locks and condition variables too). FEX waits for its own locks with the same call in the middle of 32-bit
+  code, and used up a wake-up meant for that code, which then slept forever: Batman: Arkham Asylum froze with
+  DXVK's worker thread asleep on a free lock (Pocket Max, 2026-12-29). In a test that keeps FEX translating,
+  30 of 2,000 wake-ups were lost without it and none of 463,000 with it. Not in WineHQ as of 2026-12-29.
 
 The patches from Armada (armada-os/armada main 5480ee9d, `packages/armada-proton/patches/`) and DroidDeck
 (Droid-Deck/DroidDeck, DroidDeck-Proton) keep their authors and dates; Armada's files without an author

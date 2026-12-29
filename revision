@@ -24,4 +24,6 @@
 # 10: upstream's commits where upstream has the fix: FEX's processor count is FEX's 9e159d335 (FEX-2612.1)
 #    instead of Armada's (patches/FEX/0003); FEX/0004, wine/0002 and wine/0016 are FEX's 74270a77e and
 #    WineHQ's c5a96a0b and 80e1217aa0 as they are.
-10
+# 11: the 32-bit code of a WoW64 thread has its own alert (patches/wine/0018): FEX's own lock waits used up
+#    wake-ups meant for the game, and 32-bit games froze (Batman: Arkham Asylum).
+11
